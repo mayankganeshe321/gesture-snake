@@ -41,22 +41,32 @@ class GestureEngine {
     this.mpHands = null;
     this.mpBusy = false;
     this.lastLandmarks = null;
+    this.smoothLandmarks = null;
     this.palmHistory = [];
+    this.lastZoneDir = null;
+    this.handPosture = "NONE";
+    this.openPalmHoldStart = 0;
 
-    // Motion-flow fallback internals
+    // Motion-flow + YCbCr skin fusion fallback internals
     this.prevGray = null;
     this.motionTrail = [];
     this.lastMotionVec = { dx: 0, dy: 0, energy: 0 };
 
-    // Cooldown & smoothing
+    // Cooldown, reversal suppression & CV telemetry
     this.lastTriggerAt = 0;
     this.lastTriggerDir = null;
-    this.cooldownMs = 250;
+    this.lastSwipeDir = null;
+    this.lastSwipeAt = 0;
+    this.cooldownMs = 240;
     this.sameDirCooldownMs = 460;
+    this.reversalBlockMs = 360;
     this.lastPoseLabel = null;
     this.poseStreak = 0;
     this.arrowFlash = null;
     this.lastPointVec = null;
+    this.fps = 0;
+    this._fpsFrames = 0;
+    this._fpsLast = performance.now();
 
     // Trainable k-NN AI Model
     this.samples = []; // { label, vec, source }
@@ -322,6 +332,16 @@ class GestureEngine {
         this._drawMotionOverlay();
       }
 
+      // Update & draw real-time CV HUD telemetry (FPS, posture, lock state)
+      this._fpsFrames++;
+      const nowT = performance.now();
+      if (nowT - this._fpsLast >= 500) {
+        this.fps = Math.round((this._fpsFrames * 1000) / (nowT - this._fpsLast));
+        this._fpsFrames = 0;
+        this._fpsLast = nowT;
+      }
+      this._drawTelemetryHUD();
+
       // Draw brief directional flash arrow inside preview
       this._drawArrowFlash();
     }
@@ -378,6 +398,43 @@ class GestureEngine {
     return { label, confidence: conf };
   }
 
+  _smoothLandmarksEMA(raw) {
+    // Adaptive exponential smoothing: calmer when still, snappier during fast moves
+    if (!this.smoothLandmarks || this.smoothLandmarks.length !== raw.length) {
+      this.smoothLandmarks = raw.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
+      return this.smoothLandmarks;
+    }
+    for (let i = 0; i < raw.length; i++) {
+      const prev = this.smoothLandmarks[i];
+      const delta = Math.hypot(raw[i].x - prev.x, raw[i].y - prev.y);
+      const a = delta > 0.045 ? 0.72 : delta > 0.015 ? 0.48 : 0.28;
+      prev.x += (raw[i].x - prev.x) * a;
+      prev.y += (raw[i].y - prev.y) * a;
+      prev.z += ((raw[i].z || 0) - prev.z) * a;
+    }
+    return this.smoothLandmarks;
+  }
+
+  _analyzeHandPosture(lms) {
+    const wrist = lms[0];
+    const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const scale = Math.max(0.02, dist(wrist, lms[9]));
+    const indexExt = dist(wrist, lms[8]) > dist(wrist, lms[6]) * 1.16;
+    const middleExt = dist(wrist, lms[12]) > dist(wrist, lms[10]) * 1.15;
+    const ringExt = dist(wrist, lms[16]) > dist(wrist, lms[14]) * 1.15;
+    const pinkyExt = dist(wrist, lms[20]) > dist(wrist, lms[18]) * 1.15;
+    const thumbExt = dist(lms[17], lms[4]) > dist(lms[17], lms[2]) * 1.18;
+    const pinchDist = dist(lms[4], lms[8]) / scale;
+
+    const fingers =
+      (indexExt ? 1 : 0) + (middleExt ? 1 : 0) + (ringExt ? 1 : 0) + (pinkyExt ? 1 : 0);
+    if (pinchDist < 0.36 && middleExt) return { name: "PINCH", fingers, indexExt, scale };
+    if (fingers === 0 && !thumbExt) return { name: "FIST", fingers, indexExt, scale };
+    if (fingers === 4 && thumbExt) return { name: "OPEN PALM", fingers, indexExt, scale };
+    if (indexExt && fingers <= 2) return { name: "POINTING", fingers, indexExt, scale };
+    return { name: "HAND", fingers, indexExt, scale };
+  }
+
   // -------------------------------------------------------------------------
   // MediaPipe 21-Landmark Hand Tracking
   // -------------------------------------------------------------------------
@@ -387,15 +444,20 @@ class GestureEngine {
     const lms = results.multiHandLandmarks && results.multiHandLandmarks[0];
     if (!lms) {
       this.lastLandmarks = null;
+      this.smoothLandmarks = null;
       this.lastPointVec = null;
+      this.lastZoneDir = null;
+      this.handPosture = "NONE";
+      this.openPalmHoldStart = 0;
       this.palmHistory = [];
       this.poseStreak = 0;
       this.onConfidence(0);
       return;
     }
 
-    // Mirror x so coordinates match the mirrored webcam preview
-    const mirrored = lms.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z || 0 }));
+    // Mirror x so coordinates match preview, then apply adaptive EMA smoothing
+    const rawMirrored = lms.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z || 0 }));
+    const mirrored = this._smoothLandmarksEMA(rawMirrored);
     this.lastLandmarks = mirrored;
 
     if (!this.mpFirstHandLogged) {
@@ -403,10 +465,37 @@ class GestureEngine {
       this._logDebug("mediapipe_first_hand", { ok: true });
     }
 
+    // Classify posture (OPEN PALM / POINTING / FIST / PINCH)
+    const posture = this._analyzeHandPosture(mirrored);
+    this.handPosture = posture.name;
+
+    // Fist resets buffers cleanly (acts as a neutral clutch to reposition hand!)
+    if (posture.name === "FIST") {
+      this.palmHistory = [];
+      this.lastZoneDir = null;
+      this.lastPointVec = null;
+      this.openPalmHoldStart = 0;
+      this.onConfidence(10);
+      return;
+    }
+
     // Track hand anchor (blend palm center + index fingertip for ultra-responsive steering)
     const hx = mirrored[9].x * 0.55 + mirrored[8].x * 0.45;
     const hy = mirrored[9].y * 0.55 + mirrored[8].y * 0.45;
     this.lastZoneDir = this._getZoneDirection(hx, hy);
+
+    // Hold OPEN PALM ("Hi!") inside the center circle for 550ms to toggle Pause
+    if (posture.name === "OPEN PALM" && !this.lastZoneDir) {
+      const now = performance.now();
+      if (!this.openPalmHoldStart) this.openPalmHoldStart = now;
+      if (now - this.openPalmHoldStart >= 550) {
+        this.openPalmHoldStart = 0;
+        this._emit("PAUSE", 0.94, "HI PALM");
+        return;
+      }
+    } else {
+      this.openPalmHoldStart = 0;
+    }
 
     // Extract normalized 42-D feature vector for k-NN AI model
     const feat = this._extractLandmarkFeatures(mirrored);
@@ -456,7 +545,7 @@ class GestureEngine {
       }
     }
 
-    // 3) Swipe detection via palm / index-tip trajectory (slide hand UP / DOWN / LEFT / RIGHT)
+    // 4) Swipe detection via palm / index-tip trajectory (slide hand UP / DOWN / LEFT / RIGHT)
     if (this.gestureMode === "swipe" || this.gestureMode === "hybrid") {
       const now = performance.now();
       const px = (mirrored[0].x + mirrored[9].x + mirrored[8].x) / 3;
@@ -483,7 +572,7 @@ class GestureEngine {
         const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.2;
         if (mag >= thresh && dominant) {
           const dir = absX > absY ? (dx > 0 ? "RIGHT" : "LEFT") : dy > 0 ? "DOWN" : "UP";
-          this._emit(dir, Math.min(0.99, 0.72 + conf * 0.27), "SWIPE");
+          this._emit(dir, Math.min(0.99, 0.72 + conf * 0.27), "SWIPE", true);
           this.palmHistory = [{ x: last.x, y: last.y, t: now }];
         }
       }
@@ -534,21 +623,32 @@ class GestureEngine {
     let sumX = 0;
     let sumY = 0;
     let count = 0;
+    let skinWeightSum = 0;
     const diffThresh = [34, 28, 22, 17, 13][this.sensitivity - 1];
 
-    // Simple 4-quadrant motion energy + centroid for offline features
+    // Computer Vision: YCbCr skin-tone weighted motion mask ignores shadows/walls
     const grid = new Array(8).fill(0);
     for (let y = 2; y < wh - 2; y += 2) {
       for (let x = 2; x < ww - 2; x += 2) {
         const i = y * ww + x;
         const d = Math.abs(gray[i] - this.prevGray[i]);
         if (d > diffThresh) {
-          sumX += x;
-          sumY += y;
+          const pIdx = i * 4;
+          const r = frame[pIdx];
+          const g = frame[pIdx + 1];
+          const b = frame[pIdx + 2];
+          const cb = 128 - 0.168736 * r - 0.331264 * g + 0.5 * b;
+          const cr = 128 + 0.5 * r - 0.418688 * g - 0.081312 * b;
+          const isSkin = cb >= 77 && cb <= 129 && cr >= 131 && cr <= 178;
+          const w = isSkin ? 2.4 : 0.7;
+
+          sumX += x * w;
+          sumY += y * w;
+          skinWeightSum += w;
           count++;
           const col = Math.min(3, Math.floor((x / ww) * 4));
           const row = y < wh / 2 ? 0 : 1;
-          grid[row * 4 + col] += 1;
+          grid[row * 4 + col] += w;
         }
       }
     }
@@ -557,9 +657,9 @@ class GestureEngine {
     const now = performance.now();
     const minPixels = [90, 65, 45, 32, 22][this.sensitivity - 1];
 
-    if (count > minPixels) {
-      const cx = sumX / count / ww;
-      const cy = sumY / count / wh;
+    if (count > minPixels && skinWeightSum > 0) {
+      const cx = sumX / skinWeightSum / ww;
+      const cy = sumY / skinWeightSum / wh;
       this.motionTrail.push({ x: cx, y: cy, t: now });
       while (this.motionTrail.length > 0 && now - this.motionTrail[0].t > 240) {
         this.motionTrail.shift();
@@ -603,7 +703,7 @@ class GestureEngine {
           const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.25;
           if (this.motionTrail.length >= 2 && mag >= swipeThresh && dominant) {
             const dir = absX > absY ? (dx > 0 ? "RIGHT" : "LEFT") : dy > 0 ? "DOWN" : "UP";
-            this._emit(dir, Math.min(0.96, 0.65 + conf * 0.3), "MOTION");
+            this._emit(dir, Math.min(0.96, 0.65 + conf * 0.3), "MOTION", true);
             this.motionTrail = [];
           }
         }
@@ -619,12 +719,21 @@ class GestureEngine {
     }
   }
 
-  _emit(label, confidence, source) {
+  _emit(label, confidence, source, isSwipe = false) {
     const now = performance.now();
+    const opp = { UP: "DOWN", DOWN: "UP", LEFT: "RIGHT", RIGHT: "LEFT" };
+    // Suppress accidental return-stroke bounce right after a swipe
+    if (isSwipe && this.lastSwipeDir && opp[this.lastSwipeDir] === label && now - this.lastSwipeAt < this.reversalBlockMs) {
+      return;
+    }
     const waitMs = label === this.lastTriggerDir ? this.sameDirCooldownMs : this.cooldownMs;
     if (now - this.lastTriggerAt < waitMs) return;
     this.lastTriggerAt = now;
     this.lastTriggerDir = label;
+    if (isSwipe) {
+      this.lastSwipeDir = label;
+      this.lastSwipeAt = now;
+    }
     this.arrowFlash = { label, until: now + 380 };
     this.onGesture(label, confidence, source);
   }
@@ -823,6 +932,37 @@ class GestureEngine {
       ctx.fillStyle = active === item.key ? accent : "rgba(255,255,255,0.38)";
       ctx.fillText(item.text, item.x, item.y);
     }
+
+    // Open-palm ("Hi!") Pause charge ring in center
+    if (this.openPalmHoldStart > 0) {
+      const pct = Math.min(1, (performance.now() - this.openPalmHoldStart) / 550);
+      ctx.beginPath();
+      ctx.arc(cx, cy, r + 5, -Math.PI / 2, -Math.PI / 2 + Math.PI * 2 * pct);
+      ctx.strokeStyle = "#fbbf24";
+      ctx.lineWidth = 3;
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  _drawTelemetryHUD() {
+    const ctx = this.ctx;
+    ctx.save();
+    ctx.font = "bold 9px Consolas, monospace";
+    ctx.textBaseline = "top";
+    const lockText =
+      this.engineType === "mediapipe" && this.lastLandmarks
+        ? `${this.handPosture} • ${this.fps} FPS`
+        : this.engineType === "mediapipe"
+          ? `SCANNING • ${this.fps} FPS`
+          : `SKIN FLOW • ${this.fps} FPS`;
+    const padX = 6;
+    const tw = ctx.measureText(lockText).width + padX * 2;
+    ctx.fillStyle = "rgba(6, 10, 18, 0.72)";
+    ctx.fillRect(8, 8, tw, 17);
+    ctx.fillStyle =
+      this.engineType === "mediapipe" && this.lastLandmarks ? "#22f3a8" : "#cbd5e1";
+    ctx.fillText(lockText, 8 + padX, 12);
     ctx.restore();
   }
 

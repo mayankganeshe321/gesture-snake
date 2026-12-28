@@ -22,9 +22,9 @@
 
 - **Modern Dynamic UI & UX**: Smooth 60fps interpolated snake motion, glowing neon trails, particle bursts, combo streak multipliers, golden bonus orbs with shrinking ring timers, and gentle screen shake.
 - **4 Switchable Themes**: `Cyber Neon`, `Nokia 3310`, `Solar Ember`, and `Frost Prism`.
-- **Hybrid Hand Gesture AI**:
-  - **MediaPipe 21-Landmark Hand Tracking** (when online) for crisp hand skeleton tracking & swipe/pose detection.
-  - **Instant Offline Motion-Flow Tracker** (zero download fallback) that tracks directional hand swipes (`UP`, `DOWN`, `LEFT`, `RIGHT`) directly on the canvas.
+- **Hybrid Hand Gesture Computer Vision**:
+  - **MediaPipe 21-Landmark Hand Tracking** with adaptive **EMA landmark smoothing** (eliminates jitter), live **posture recognition** (`POINTING` to steer, **Open Palm "Hi!"** in center to pause/resume, **Fist** neutral clutch to reposition), **4-zone steering guide**, and **FPS telemetry HUD**.
+  - **Offline YCbCr Skin-Tone Motion-Flow Tracker** (zero download fallback) that fuses skin-color weighting with dominant-axis motion and **swipe return-stroke suppression** so accidental pull-backs don't reverse you.
 - **Train Your Own AI Gesture Model**:
   - Click **Train AI** in the gesture panel to capture labeled samples for `UP`, `DOWN`, `LEFT`, `RIGHT`, and `PAUSE`.
   - Runs an instant **k-NN classifier with live hold-out accuracy**, saved directly to `models/gesture_model.json`.
