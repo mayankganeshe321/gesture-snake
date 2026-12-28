@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="neon">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Gesture Snake — Modern AI Arcade</title>
+  <link rel="icon" href="/favicon.ico" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="ambient ambient-1"></div>
+  <div class="ambient ambient-2"></div>
+  <div class="ambient ambient-3"></div>
+
+  <div class="app-shell">
+    <!-- Top Navigation Bar -->
+    <header class="topbar glass">
+      <div class="brand">
+        <div class="brand-logo" aria-hidden="true">
+          <span class="logo-dot"></span>
+          <span class="logo-wave"></span>
+        </div>
+        <div>
+          <h1>GESTURE <span>SNAKE</span></h1>
+          <p class="subtitle">AI Hand Control &bull; Modern &amp; Nokia Classic</p>
+        </div>
+      </div>
+
+      <div class="toolbar">
+        <div class="pill-group" id="themeGroup" title="Switch theme (T)">
+          <button class="pill active" data-theme="neon">Neon</button>
+          <button class="pill" data-theme="nokia">Nokia</button>
+          <button class="pill" data-theme="ember">Ember</button>
+          <button class="pill" data-theme="frost">Frost</button>
+        </div>
+
+        <button class="ctrl-btn" id="modeBtn" title="Toggle wall mode">
+          <span class="lbl">WALLS</span>
+          <strong id="modeLabel">WRAP</strong>
+        </button>
+
+        <button class="ctrl-btn" id="speedBtn" title="Cycle game speed">
+          <span class="lbl">SPEED</span>
+          <strong id="speedLabel">ARCADE</strong>
+        </button>
+
+        <button class="icon-btn" id="soundBtn" title="Toggle sound (M)" aria-label="Toggle sound">
+          <span id="soundIcon">🔊</span>
+        </button>
+      </div>
+    </header>
+
+    <!-- Main Two-Column Content -->
+    <main class="workspace">
+      <!-- Left: Game Arena -->
+      <section class="arena-panel glass">
+        <div class="hud-strip">
+          <div class="stat-card">
+            <span class="stat-label">SCORE</span>
+            <span class="stat-value" id="scoreVal">0</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">BEST</span>
+            <span class="stat-value accent" id="bestVal">0</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">COMBO</span>
+            <span class="stat-value combo" id="comboVal">x1</span>
+          </div>
+          <div class="stat-card">
+            <span class="stat-label">LENGTH</span>
+            <span class="stat-value" id="lenVal">3</span>
+          </div>
+          <div class="bonus-meter" id="bonusMeter">
+            <span class="bonus-label">BONUS ORB</span>
+            <div class="bonus-track">
+              <div class="bonus-fill" id="bonusFill"></div>
+            </div>
+          </div>
+        </div>
+
+        <div class="canvas-wrap" id="canvasWrap">
+          <canvas id="gameCanvas" width="672" height="504"></canvas>
+
+          <!-- Overlay: Menu / Start -->
+          <div class="overlay" id="menuOverlay">
+            <div class="overlay-card glass-strong">
+              <div class="badge">AI HAND-TRACKED ARCADE</div>
+              <h2>READY TO <span>SLITHER?</span></h2>
+              <p class="overlay-sub">
+                Swipe your hand <b>UP / DOWN / LEFT / RIGHT</b> in front of the camera,
+                or steer with <b>Arrow Keys / WASD</b>.
+              </p>
+              <div class="cta-row">
+                <button class="btn-primary" id="startBtn">▶ PLAY NOW</button>
+                <button class="btn-secondary" id="quickCamBtn">✋ Enable Gesture Cam</button>
+              </div>
+              <div class="mini-hints">
+                <span><kbd>WASD</kbd> / <kbd>↑↓←→</kbd> Steer</span>
+                <span><kbd>Space</kbd> Pause</span>
+                <span><kbd>G</kbd> Camera</span>
+                <span><kbd>T</kbd> Theme</span>
+              </div>
+            </div>
+          </div>
+
+          <!-- Overlay: Paused -->
+          <div class="overlay hidden" id="pauseOverlay">
+            <div class="overlay-card glass-strong compact">
+              <div class="badge">PAUSED</div>
+              <h2>GAME <span>PAUSED</span></h2>
+              <div class="cta-row">
+                <button class="btn-primary" id="resumeBtn">▶ RESUME</button>
+                <button class="btn-secondary" id="restartPauseBtn">↻ RESTART</button>
+              </div>
+            </div>
+          </div>
+
+          <!-- Overlay: Game Over -->
+          <div class="overlay hidden" id="gameOverOverlay">
+            <div class="overlay-card glass-strong">
+              <div class="badge danger" id="recordBadge">RUN COMPLETE</div>
+              <h2>GAME <span>OVER</span></h2>
+              <div class="final-stats">
+                <div><span>SCORE</span><strong id="finalScore">0</strong></div>
+                <div><span>BEST</span><strong id="finalBest">0</strong></div>
+                <div><span>MAX COMBO</span><strong id="finalCombo">x1</strong></div>
+              </div>
+              <div class="leaderboard" id="leaderboardBox">
+                <div class="lb-title">TOP SCORES (<span id="lbMode">WRAP</span>)</div>
+                <ol id="leaderboardList"></ol>
+              </div>
+              <div class="cta-row">
+                <button class="btn-primary" id="retryBtn">↻ PLAY AGAIN</button>
+                <button class="btn-secondary" id="menuBtn">⌂ MENU</button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="arena-footer">
+          <div class="status-pills">
+            <span class="chip" id="stateChip">READY</span>
+            <span class="chip muted" id="lastInputChip">INPUT: KEYBOARD</span>
+          </div>
+          <div class="footer-actions">
+            <button class="tiny-btn" id="pauseBtn">⏸ Pause</button>
+            <button class="tiny-btn" id="restartBtn">↻ Restart</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- Right: Hand Gesture AI Studio -->
+      <aside class="gesture-panel glass">
+        <div class="panel-head">
+          <div>
+            <h3>HAND GESTURE <span>AI</span></h3>
+            <p class="panel-sub" id="engineStatus">Camera off &bull; Click Enable</p>
+          </div>
+          <button class="btn-toggle" id="camToggleBtn">ENABLE</button>
+        </div>
+
+        <!-- Webcam Preview -->
+        <div class="cam-box">
+          <video id="webcamVideo" autoplay playsinline muted></video>
+          <canvas id="camCanvas" width="320" height="220"></canvas>
+          <div class="cam-placeholder" id="camPlaceholder">
+            <div class="hand-icon">✋</div>
+            <p>Turn on webcam for live<br /><b>swipe &amp; AI gesture</b> control</p>
+          </div>
+          <div class="gesture-toast" id="gestureToast">READY</div>
+          <div class="engine-badge" id="engineBadge">STANDBY</div>
+        </div>
+
+        <!-- Live Direction Compass -->
+        <div class="compass-row">
+          <div class="compass">
+            <div class="dir-pill up" data-dir="UP">▲ UP</div>
+            <div class="dir-pill left" data-dir="LEFT">◀ LEFT</div>
+            <div class="dir-pill center" data-dir="PAUSE" id="pauseDirPill">⏸</div>
+            <div class="dir-pill right" data-dir="RIGHT">RIGHT ▶</div>
+            <div class="dir-pill down" data-dir="DOWN">▼ DOWN</div>
+          </div>
+          <div class="confidence-wrap">
+            <div class="conf-meta">
+              <span>AI Confidence</span>
+              <strong id="confVal">0%</strong>
+            </div>
+            <div class="conf-bar"><div class="conf-fill" id="confFill"></div></div>
+            <div class="mode-seg" id="gestureModeGroup">
+              <button class="seg active" data-gmode="hybrid">Hybrid</button>
+              <button class="seg" data-gmode="swipe">Swipe</button>
+              <button class="seg" data-gmode="pose">AI Pose</button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Sensitivity Slider -->
+        <div class="slider-row">
+          <div class="slider-meta">
+            <span>Swipe Sensitivity</span>
+            <strong id="sensVal">Medium</strong>
+          </div>
+          <input type="range" id="sensSlider" min="1" max="5" step="1" value="3" />
+        </div>
+
+        <!-- Interactive AI Model Trainer -->
+        <div class="trainer-box">
+          <div class="trainer-head">
+            <div>
+              <h4>TRAIN CUSTOM AI MODEL</h4>
+              <p id="modelStatus">Pre-calibrated swipe active</p>
+            </div>
+            <span class="acc-badge" id="accBadge">k-NN</span>
+          </div>
+
+          <div class="label-grid" id="trainLabelGrid">
+            <button class="lbl-btn active" data-label="UP">UP <span id="cnt-UP">0</span></button>
+            <button class="lbl-btn" data-label="DOWN">DOWN <span id="cnt-DOWN">0</span></button>
+            <button class="lbl-btn" data-label="LEFT">LEFT <span id="cnt-LEFT">0</span></button>
+            <button class="lbl-btn" data-label="RIGHT">RIGHT <span id="cnt-RIGHT">0</span></button>
+            <button class="lbl-btn" data-label="PAUSE">PAUSE <span id="cnt-PAUSE">0</span></button>
+          </div>
+
+          <div class="trainer-actions">
+            <button class="btn-cap" id="captureBtn">● Capture (6)</button>
+            <button class="btn-train" id="trainBtn">⚡ Train &amp; Save</button>
+            <button class="btn-clear" id="clearModelBtn" title="Clear training samples">🗑</button>
+          </div>
+          <p class="trainer-tip" id="trainerTip">
+            Hold a pose or swipe toward camera, click <b>Capture</b>, then <b>Train &amp; Save</b>.
+          </p>
+        </div>
+      </aside>
+    </main>
+  </div>
+
+  <!-- Hidden canvas for optical motion-flow fallback -->
+  <canvas id="motionWork" width="80" height="60" style="display:none;"></canvas>
+
+  <script src="audio.js"></script>
+  <script src="gesture.js"></script>
+  <script src="game.js"></script>
+</body>
+</html>

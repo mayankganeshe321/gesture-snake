@@ -1,0 +1,681 @@
+/*
+ * Gesture Snake — Hybrid AI Hand Gesture Engine
+ * 1) Loads MediaPipe Hands (21 3D landmarks) from CDN if reachable for crisp
+ *    skeleton tracking, index-finger swipe detection, and pose classification.
+ * 2) Automatically falls back to a zero-dependency built-in Optical Motion-Flow
+ *    tracker so UP / DOWN / LEFT / RIGHT hand swipes work 100% offline.
+ * 3) Includes a real client-side k-NN AI Gesture Trainer with leave-one-out
+ *    cross-validation accuracy scoring, persisted via /api/model.
+ */
+
+const HAND_CONNECTIONS = [
+  [0, 1], [1, 2], [2, 3], [3, 4],
+  [0, 5], [5, 6], [6, 7], [7, 8],
+  [5, 9], [9, 10], [10, 11], [11, 12],
+  [9, 13], [13, 14], [14, 15], [15, 16],
+  [13, 17], [17, 18], [18, 19], [19, 20],
+  [0, 17],
+];
+
+class GestureEngine {
+  constructor(opts) {
+    this.video = opts.video;
+    this.canvas = opts.canvas;
+    this.ctx = this.canvas.getContext("2d");
+    this.workCanvas = opts.workCanvas;
+    this.workCtx = this.workCanvas.getContext("2d", { willReadFrequently: true });
+
+    this.onGesture = opts.onGesture || (() => {});
+    this.onStatus = opts.onStatus || (() => {});
+    this.onConfidence = opts.onConfidence || (() => {});
+
+    this.running = false;
+    this.stream = null;
+    this.rafId = null;
+
+    this.engineType = "standby"; // "mediapipe" | "motion" | "standby"
+    this.gestureMode = "hybrid"; // "hybrid" | "swipe" | "pose"
+    this.sensitivity = 3; // 1 (strict) .. 5 (very sensitive)
+
+    // MediaPipe internals
+    this.mpHands = null;
+    this.mpBusy = false;
+    this.lastLandmarks = null;
+    this.palmHistory = [];
+
+    // Motion-flow fallback internals
+    this.prevGray = null;
+    this.motionTrail = [];
+    this.lastMotionVec = { dx: 0, dy: 0, energy: 0 };
+
+    // Cooldown & smoothing
+    this.lastTriggerAt = 0;
+    this.cooldownMs = 310;
+    this.lastPoseLabel = null;
+    this.poseStreak = 0;
+    this.arrowFlash = null;
+
+    // Trainable k-NN AI Model
+    this.samples = []; // { label, vec, source }
+    this.modelTrained = false;
+    this.modelAccuracy = null;
+    this.lastFeatureVec = null;
+    this.loadSavedModel();
+  }
+
+  async loadSavedModel() {
+    try {
+      const res = await fetch("/api/model", { cache: "no-store" });
+      if (!res.ok) return;
+      const data = await res.json();
+      if (Array.isArray(data.samples) && data.samples.length > 0) {
+        this.samples = data.samples;
+        this.modelTrained = Boolean(data.trained);
+        this.modelAccuracy = data.accuracy ?? null;
+      }
+    } catch {
+      try {
+        const raw = localStorage.getItem("gsnake_model");
+        if (raw) {
+          const data = JSON.parse(raw);
+          this.samples = data.samples || [];
+          this.modelTrained = Boolean(data.trained);
+          this.modelAccuracy = data.accuracy ?? null;
+        }
+      } catch {}
+    }
+  }
+
+  getCounts() {
+    const counts = { UP: 0, DOWN: 0, LEFT: 0, RIGHT: 0, PAUSE: 0 };
+    for (const s of this.samples) {
+      if (counts[s.label] !== undefined) counts[s.label]++;
+    }
+    return counts;
+  }
+
+  async start() {
+    if (this.running) return true;
+    try {
+      this.onStatus("Requesting camera…", "LOADING");
+      this.stream = await navigator.mediaDevices.getUserMedia({
+        video: {
+          facingMode: "user",
+          width: { ideal: 320 },
+          height: { ideal: 240 },
+        },
+        audio: false,
+      });
+      this.video.srcObject = this.stream;
+      await this.video.play();
+
+      this.running = true;
+      this.prevGray = null;
+      this.palmHistory = [];
+      this.motionTrail = [];
+
+      // Start immediately with offline motion engine so user has zero wait,
+      // then seamlessly upgrade to MediaPipe 21-landmark tracking if CDN loads.
+      this.engineType = "motion";
+      this.onStatus("Motion AI active (loading Hand AI…)", "MOTION AI");
+      this._loop();
+      this._tryLoadMediaPipe();
+      return true;
+    } catch (err) {
+      this.running = false;
+      this.engineType = "standby";
+      this.onStatus("Camera blocked or unavailable", "NO CAMERA");
+      return false;
+    }
+  }
+
+  stop() {
+    this.running = false;
+    if (this.rafId) {
+      cancelAnimationFrame(this.rafId);
+      this.rafId = null;
+    }
+    if (this.stream) {
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+    }
+    this.video.srcObject = null;
+    this.lastLandmarks = null;
+    this.engineType = "standby";
+    this.ctx.clearRect(0, 0, this.canvas.width, this.canvas.height);
+    this.onStatus("Camera off • Click Enable", "STANDBY");
+    this.onConfidence(0);
+  }
+
+  _tryLoadMediaPipe() {
+    if (this.mpHands) {
+      if (this.running) {
+        this.engineType = "mediapipe";
+        this.onStatus("MediaPipe Hand AI active", "HAND AI 21PT");
+      }
+      return;
+    }
+
+    const loadScript = (src) =>
+      new Promise((resolve, reject) => {
+        if (window.Hands) return resolve();
+        const s = document.createElement("script");
+        s.src = src;
+        s.async = true;
+        s.onload = () => resolve();
+        s.onerror = () => reject(new Error("CDN failed"));
+        document.head.appendChild(s);
+      });
+
+    const base = "https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240";
+    loadScript(`${base}/hands.js`)
+      .then(() => {
+        if (!window.Hands || !this.running) return;
+        const hands = new window.Hands({
+          locateFile: (file) => `${base}/${file}`,
+        });
+        hands.setOptions({
+          maxNumHands: 1,
+          modelComplexity: 0,
+          minDetectionConfidence: 0.55,
+          minTrackingConfidence: 0.5,
+        });
+        hands.onResults((results) => this._onMediaPipeResults(results));
+        this.mpHands = hands;
+        this.engineType = "mediapipe";
+        this.onStatus("MediaPipe 21-point AI active", "HAND AI 21PT");
+      })
+      .catch(() => {
+        if (this.running) {
+          this.engineType = "motion";
+          this.onStatus("Offline Motion-Flow AI active", "MOTION AI");
+        }
+      });
+  }
+
+  _loop() {
+    if (!this.running) return;
+    const vw = this.video.videoWidth;
+    const vh = this.video.videoHeight;
+
+    if (vw > 0 && vh > 0) {
+      const cw = this.canvas.width;
+      const ch = this.canvas.height;
+
+      // Mirror camera feed for natural feel
+      this.ctx.save();
+      this.ctx.scale(-1, 1);
+      this.ctx.drawImage(this.video, -cw, 0, cw, ch);
+      this.ctx.restore();
+
+      // Always run fast lightweight motion tracker as instant fallback / helper
+      this._processMotionFrame();
+
+      if (this.engineType === "mediapipe" && this.mpHands && !this.mpBusy) {
+        this.mpBusy = true;
+        this.mpHands
+          .send({ image: this.video })
+          .catch(() => {})
+          .finally(() => {
+            this.mpBusy = false;
+          });
+      }
+
+      if (this.engineType === "mediapipe" && this.lastLandmarks) {
+        this._drawHandSkeleton(this.lastLandmarks);
+      } else {
+        this._drawMotionOverlay();
+      }
+
+      // Draw brief directional flash arrow inside preview
+      this._drawArrowFlash();
+    }
+
+    this.rafId = requestAnimationFrame(() => this._loop());
+  }
+
+  // -------------------------------------------------------------------------
+  // MediaPipe 21-Landmark Hand Tracking
+  // -------------------------------------------------------------------------
+
+  _onMediaPipeResults(results) {
+    if (!this.running) return;
+    const lms = results.multiHandLandmarks && results.multiHandLandmarks[0];
+    if (!lms) {
+      this.lastLandmarks = null;
+      this.palmHistory = [];
+      this.onConfidence(0);
+      return;
+    }
+
+    // Mirror x so coordinates match the mirrored webcam preview
+    const mirrored = lms.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z || 0 }));
+    this.lastLandmarks = mirrored;
+
+    // Extract normalized 42-D feature vector for k-NN AI model
+    const feat = this._extractLandmarkFeatures(mirrored);
+    this.lastFeatureVec = { vec: feat, source: "landmark" };
+
+    // 1) Custom trained k-NN Pose Classification (when enabled)
+    if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.modelTrained) {
+      const pred = this.predict(feat, "landmark");
+      if (pred && pred.confidence >= 0.62) {
+        this.onConfidence(Math.round(pred.confidence * 100));
+        if (pred.label === this.lastPoseLabel) {
+          this.poseStreak++;
+          if (this.poseStreak === 3) {
+            this._emit(pred.label, pred.confidence, "AI POSE");
+          }
+        } else {
+          this.lastPoseLabel = pred.label;
+          this.poseStreak = 1;
+        }
+        if (this.gestureMode === "pose") return;
+      } else {
+        this.poseStreak = 0;
+      }
+    }
+
+    // 2) Swipe detection via palm / index-tip trajectory
+    if (this.gestureMode === "swipe" || this.gestureMode === "hybrid") {
+      const now = performance.now();
+      // Average wrist + middle MCP + index tip for super stable center
+      const px = (mirrored[0].x + mirrored[9].x + mirrored[8].x) / 3;
+      const py = (mirrored[0].y + mirrored[9].y + mirrored[8].y) / 3;
+      this.palmHistory.push({ x: px, y: py, t: now });
+      while (this.palmHistory.length > 0 && now - this.palmHistory[0].t > 260) {
+        this.palmHistory.shift();
+      }
+
+      if (this.palmHistory.length >= 2) {
+        const first = this.palmHistory[0];
+        const last = this.palmHistory[this.palmHistory.length - 1];
+        const dx = last.x - first.x;
+        const dy = last.y - first.y;
+        const mag = Math.hypot(dx, dy);
+
+        // Threshold scales cleanly with sensitivity slider (1..5)
+        const thresh = [0.22, 0.175, 0.135, 0.10, 0.072][this.sensitivity - 1];
+        const conf = Math.min(1, mag / (thresh * 1.6));
+        this.onConfidence(Math.round(conf * 100));
+
+        if (mag >= thresh) {
+          const dir =
+            Math.abs(dx) > Math.abs(dy)
+              ? dx > 0
+                ? "RIGHT"
+                : "LEFT"
+              : dy > 0
+                ? "DOWN"
+                : "UP";
+          this._emit(dir, Math.min(0.99, 0.68 + conf * 0.31), "SWIPE");
+          this.palmHistory = [{ x: last.x, y: last.y, t: now }];
+        }
+      }
+    }
+  }
+
+  _extractLandmarkFeatures(lms) {
+    // Translation- and scale-invariant 42-D vector relative to wrist (landmark 0)
+    const wx = lms[0].x;
+    const wy = lms[0].y;
+    const scale = Math.max(
+      0.01,
+      Math.hypot(lms[9].x - wx, lms[9].y - wy)
+    );
+    const vec = [];
+    for (let i = 0; i < lms.length; i++) {
+      vec.push((lms[i].x - wx) / scale);
+      vec.push((lms[i].y - wy) / scale);
+    }
+    return vec;
+  }
+
+  // -------------------------------------------------------------------------
+  // Built-in Offline Optical Motion-Flow Tracker (Fallback + Zero-Download)
+  // -------------------------------------------------------------------------
+
+  _processMotionFrame() {
+    const ww = this.workCanvas.width;
+    const wh = this.workCanvas.height;
+
+    this.workCtx.save();
+    this.workCtx.scale(-1, 1);
+    this.workCtx.drawImage(this.video, -ww, 0, ww, wh);
+    this.workCtx.restore();
+
+    const frame = this.workCtx.getImageData(0, 0, ww, wh).data;
+    const gray = new Float32Array(ww * wh);
+    for (let i = 0; i < ww * wh; i++) {
+      const idx = i * 4;
+      gray[i] = frame[idx] * 0.299 + frame[idx + 1] * 0.587 + frame[idx + 2] * 0.114;
+    }
+
+    if (!this.prevGray) {
+      this.prevGray = gray;
+      return;
+    }
+
+    let sumX = 0;
+    let sumY = 0;
+    let count = 0;
+    const diffThresh = [34, 28, 22, 17, 13][this.sensitivity - 1];
+
+    // Simple 4-quadrant motion energy + centroid for offline features
+    const grid = new Array(8).fill(0);
+    for (let y = 2; y < wh - 2; y += 2) {
+      for (let x = 2; x < ww - 2; x += 2) {
+        const i = y * ww + x;
+        const d = Math.abs(gray[i] - this.prevGray[i]);
+        if (d > diffThresh) {
+          sumX += x;
+          sumY += y;
+          count++;
+          const col = Math.min(3, Math.floor((x / ww) * 4));
+          const row = y < wh / 2 ? 0 : 1;
+          grid[row * 4 + col] += 1;
+        }
+      }
+    }
+    this.prevGray = gray;
+
+    const now = performance.now();
+    const minPixels = [90, 65, 45, 32, 22][this.sensitivity - 1];
+
+    if (count > minPixels) {
+      const cx = sumX / count / ww;
+      const cy = sumY / count / wh;
+      this.motionTrail.push({ x: cx, y: cy, t: now });
+      while (this.motionTrail.length > 0 && now - this.motionTrail[0].t > 240) {
+        this.motionTrail.shift();
+      }
+
+      // Normalize grid feature vector for offline k-NN training
+      const gSum = Math.max(1, grid.reduce((a, b) => a + b, 0));
+      const normGrid = grid.map((v) => v / gSum);
+      const first = this.motionTrail[0];
+      const dx = cx - first.x;
+      const dy = cy - first.y;
+
+      this.lastMotionVec = { dx, dy, cx, cy, energy: Math.min(1, count / 450) };
+
+      if (this.engineType !== "mediapipe" || !this.lastLandmarks) {
+        this.lastFeatureVec = {
+          vec: [...normGrid, cx, cy, dx * 3, dy * 3],
+          source: "motion",
+        };
+      }
+
+      // If MediaPipe isn't active (or no hand found), drive controls with motion-flow
+      const shouldDrive = this.engineType === "motion" || !this.lastLandmarks;
+      if (shouldDrive) {
+        if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.modelTrained) {
+          const pred = this.predict(this.lastFeatureVec.vec, "motion");
+          if (pred && pred.confidence >= 0.65) {
+            this.onConfidence(Math.round(pred.confidence * 100));
+            this._emit(pred.label, pred.confidence, "AI POSE");
+            if (this.gestureMode === "pose") return;
+          }
+        }
+
+        if (this.gestureMode === "swipe" || this.gestureMode === "hybrid") {
+          const mag = Math.hypot(dx, dy);
+          const swipeThresh = [0.22, 0.17, 0.13, 0.095, 0.07][this.sensitivity - 1];
+          const conf = Math.min(1, mag / (swipeThresh * 1.5));
+          this.onConfidence(Math.round(conf * 100));
+          if (this.motionTrail.length >= 2 && mag >= swipeThresh) {
+            const dir =
+              Math.abs(dx) > Math.abs(dy)
+                ? dx > 0
+                  ? "RIGHT"
+                  : "LEFT"
+                : dy > 0
+                  ? "DOWN"
+                  : "UP";
+            this._emit(dir, Math.min(0.96, 0.6 + conf * 0.35), "MOTION");
+            this.motionTrail = [{ x: cx, y: cy, t: now }];
+          }
+        }
+      }
+    } else {
+      while (this.motionTrail.length > 0 && now - this.motionTrail[0].t > 240) {
+        this.motionTrail.shift();
+      }
+      this.lastMotionVec.energy *= 0.78;
+      if (this.engineType === "motion") {
+        this.onConfidence(Math.round(this.lastMotionVec.energy * 35));
+      }
+    }
+  }
+
+  _emit(label, confidence, source) {
+    const now = performance.now();
+    if (now - this.lastTriggerAt < this.cooldownMs) return;
+    this.lastTriggerAt = now;
+    this.arrowFlash = { label, until: now + 380 };
+    this.onGesture(label, confidence, source);
+  }
+
+  // -------------------------------------------------------------------------
+  // Trainable k-NN AI Gesture Model
+  // -------------------------------------------------------------------------
+
+  captureSample(label) {
+    if (!this.running || !this.lastFeatureVec) return false;
+    this.samples.push({
+      label,
+      vec: this.lastFeatureVec.vec.slice(),
+      source: this.lastFeatureVec.source,
+    });
+    return true;
+  }
+
+  predict(vec, source) {
+    const pool = this.samples.filter((s) => s.source === source && s.vec.length === vec.length);
+    if (pool.length < 3) return null;
+
+    const dists = pool.map((s) => {
+      let sum = 0;
+      for (let i = 0; i < vec.length; i++) {
+        const d = vec[i] - s.vec[i];
+        sum += d * d;
+      }
+      return { label: s.label, dist: Math.sqrt(sum) };
+    });
+    dists.sort((a, b) => a.dist - b.dist);
+
+    const k = Math.min(5, dists.length);
+    const votes = {};
+    let totalW = 0;
+    for (let i = 0; i < k; i++) {
+      const w = 1 / (dists[i].dist + 0.08);
+      votes[dists[i].label] = (votes[dists[i].label] || 0) + w;
+      totalW += w;
+    }
+
+    let bestLabel = null;
+    let bestW = 0;
+    for (const [label, w] of Object.entries(votes)) {
+      if (w > bestW) {
+        bestW = w;
+        bestLabel = label;
+      }
+    }
+    return bestLabel ? { label: bestLabel, confidence: bestW / totalW } : null;
+  }
+
+  async trainAndSave() {
+    if (this.samples.length < 6) {
+      return { ok: false, error: "Capture at least 6 samples across 2+ gestures." };
+    }
+    const labels = new Set(this.samples.map((s) => s.label));
+    if (labels.size < 2) {
+      return { ok: false, error: "Capture samples for at least 2 different labels." };
+    }
+
+    // Leave-one-out cross-validation accuracy
+    let correct = 0;
+    let total = 0;
+    for (let i = 0; i < this.samples.length; i++) {
+      const target = this.samples[i];
+      const others = this.samples.filter(
+        (s, idx) => idx !== i && s.source === target.source && s.vec.length === target.vec.length
+      );
+      if (others.length < 2) continue;
+
+      const dists = others
+        .map((s) => {
+          let sum = 0;
+          for (let j = 0; j < s.vec.length; j++) {
+            const d = target.vec[j] - s.vec[j];
+            sum += d * d;
+          }
+          return { label: s.label, dist: Math.sqrt(sum) };
+        })
+        .sort((a, b) => a.dist - b.dist);
+
+      const k = Math.min(3, dists.length);
+      const votes = {};
+      for (let m = 0; m < k; m++) {
+        votes[dists[m].label] = (votes[dists[m].label] || 0) + 1 / (dists[m].dist + 0.08);
+      }
+      const pred = Object.entries(votes).sort((a, b) => b[1] - a[1])[0][0];
+      if (pred === target.label) correct++;
+      total++;
+    }
+
+    const accuracy = total > 0 ? Math.round((correct / total) * 100) : 100;
+    this.modelTrained = true;
+    this.modelAccuracy = accuracy;
+
+    const payload = {
+      trained: true,
+      accuracy,
+      trainedAt: new Date().toISOString(),
+      samples: this.samples,
+    };
+
+    try {
+      localStorage.setItem("gsnake_model", JSON.stringify(payload));
+    } catch {}
+
+    let savedRemote = false;
+    try {
+      const res = await fetch("/api/model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      savedRemote = res.ok;
+    } catch {}
+
+    return { ok: true, accuracy, count: this.samples.length, savedRemote };
+  }
+
+  async clearModel() {
+    this.samples = [];
+    this.modelTrained = false;
+    this.modelAccuracy = null;
+    try {
+      localStorage.removeItem("gsnake_model");
+      await fetch("/api/model", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ samples: [], trained: false, accuracy: null }),
+      });
+    } catch {}
+  }
+
+  // -------------------------------------------------------------------------
+  // Canvas Overlay Visuals
+  // -------------------------------------------------------------------------
+
+  _drawHandSkeleton(lms) {
+    const ctx = this.ctx;
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#22f3a8";
+
+    ctx.save();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 2.5;
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 8;
+
+    for (const [a, b] of HAND_CONNECTIONS) {
+      ctx.beginPath();
+      ctx.moveTo(lms[a].x * cw, lms[a].y * ch);
+      ctx.lineTo(lms[b].x * cw, lms[b].y * ch);
+      ctx.stroke();
+    }
+
+    ctx.shadowBlur = 0;
+    for (let i = 0; i < lms.length; i++) {
+      const isTip = [4, 8, 12, 16, 20].includes(i);
+      ctx.fillStyle = isTip ? "#ffffff" : accent;
+      ctx.beginPath();
+      ctx.arc(lms[i].x * cw, lms[i].y * ch, isTip ? 4.2 : 2.6, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  _drawMotionOverlay() {
+    if (this.motionTrail.length < 2) return;
+    const ctx = this.ctx;
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#22f3a8";
+
+    ctx.save();
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 4;
+    ctx.lineCap = "round";
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 10;
+
+    ctx.beginPath();
+    this.motionTrail.forEach((p, idx) => {
+      const x = p.x * cw;
+      const y = p.y * ch;
+      if (idx === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.stroke();
+
+    const tip = this.motionTrail[this.motionTrail.length - 1];
+    ctx.fillStyle = "#ffffff";
+    ctx.beginPath();
+    ctx.arc(tip.x * cw, tip.y * ch, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  _drawArrowFlash() {
+    if (!this.arrowFlash) return;
+    const now = performance.now();
+    if (now > this.arrowFlash.until) {
+      this.arrowFlash = null;
+      return;
+    }
+    const alpha = Math.max(0, (this.arrowFlash.until - now) / 380);
+    const ctx = this.ctx;
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const icons = { UP: "▲", DOWN: "▼", LEFT: "◀", RIGHT: "▶", PAUSE: "⏸" };
+    const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#22f3a8";
+
+    ctx.save();
+    ctx.globalAlpha = alpha * 0.92;
+    ctx.fillStyle = accent;
+    ctx.font = "bold 54px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    ctx.shadowColor = "rgba(0,0,0,0.85)";
+    ctx.shadowBlur = 16;
+    ctx.fillText(icons[this.arrowFlash.label] || "", cw / 2, ch / 2);
+    ctx.restore();
+  }
+}
+
+window.GestureEngine = GestureEngine;
