@@ -266,10 +266,13 @@ class GestureEngine {
         });
         hands.onResults((results) => this._onMediaPipeResults(results));
         this.mpHands = hands;
+        this.mpFirstHandLogged = false;
         this.engineType = "mediapipe";
-        this.onStatus("MediaPipe 21-point AI active", "HAND AI 21PT");
+        this._logDebug("mediapipe_loaded", { ok: true });
+        this.onStatus("MediaPipe 21-pt AI active • Move hand UP/DOWN/LEFT/RIGHT", "HAND AI 21PT");
       })
-      .catch(() => {
+      .catch((err) => {
+        this._logDebug("mediapipe_load_failed", { errMsg: err?.message || String(err) });
         if (this.running) {
           this.engineType = "motion";
           this.onStatus("Offline Motion-Flow AI active", "MOTION AI");
@@ -299,11 +302,19 @@ class GestureEngine {
         this.mpBusy = true;
         this.mpHands
           .send({ image: this.video })
-          .catch(() => {})
+          .catch((err) => {
+            if (!this._mpErrLogged) {
+              this._mpErrLogged = true;
+              this._logDebug("mediapipe_send_error", { errMsg: err?.message || String(err) });
+            }
+          })
           .finally(() => {
             this.mpBusy = false;
           });
       }
+
+      // Draw subtle 4-zone directional guide (UP/DOWN/LEFT/RIGHT wedges + neutral center)
+      this._drawZoneGuide();
 
       if (this.engineType === "mediapipe" && this.lastLandmarks) {
         this._drawHandSkeleton(this.lastLandmarks);
@@ -387,6 +398,16 @@ class GestureEngine {
     const mirrored = lms.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z || 0 }));
     this.lastLandmarks = mirrored;
 
+    if (!this.mpFirstHandLogged) {
+      this.mpFirstHandLogged = true;
+      this._logDebug("mediapipe_first_hand", { ok: true });
+    }
+
+    // Track hand anchor (blend palm center + index fingertip for ultra-responsive steering)
+    const hx = mirrored[9].x * 0.55 + mirrored[8].x * 0.45;
+    const hy = mirrored[9].y * 0.55 + mirrored[8].y * 0.45;
+    this.lastZoneDir = this._getZoneDirection(hx, hy);
+
     // Extract normalized 42-D feature vector for k-NN AI model
     const feat = this._extractLandmarkFeatures(mirrored);
     this.lastFeatureVec = { vec: feat, source: "landmark" };
@@ -411,14 +432,20 @@ class GestureEngine {
       }
     }
 
-    // 2) Built-in Zero-Training Hand/Finger Pointing Direction (UP / DOWN / LEFT / RIGHT)
+    // 2) Intuitive 4-Zone Hand Position Control (place hand in TOP / BOTTOM / LEFT / RIGHT wedge)
+    if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.lastZoneDir) {
+      this.onConfidence(Math.round(this.lastZoneDir.confidence * 100));
+      this._emit(this.lastZoneDir.label, this.lastZoneDir.confidence, "ZONE");
+    }
+
+    // 3) Built-in Zero-Training Hand/Finger Pointing Direction (UP / DOWN / LEFT / RIGHT)
     if (this.gestureMode === "pose" || this.gestureMode === "hybrid") {
       const point = this._classifyPointDirection(mirrored);
       if (point) {
         this.onConfidence(Math.round(point.confidence * 100));
         if (point.label === this.lastPoseLabel) {
           this.poseStreak++;
-          if (this.poseStreak === 3) {
+          if (this.poseStreak === 2) {
             this._emit(point.label, point.confidence, "HAND DIR");
             this.poseStreak = 0;
           }
@@ -571,17 +598,13 @@ class GestureEngine {
           const swipeThresh = [0.22, 0.17, 0.13, 0.095, 0.07][this.sensitivity - 1];
           const conf = Math.min(1, mag / (swipeThresh * 1.5));
           this.onConfidence(Math.round(conf * 100));
-          if (this.motionTrail.length >= 2 && mag >= swipeThresh) {
-            const dir =
-              Math.abs(dx) > Math.abs(dy)
-                ? dx > 0
-                  ? "RIGHT"
-                  : "LEFT"
-                : dy > 0
-                  ? "DOWN"
-                  : "UP";
-            this._emit(dir, Math.min(0.96, 0.6 + conf * 0.35), "MOTION");
-            this.motionTrail = [{ x: cx, y: cy, t: now }];
+          const absX = Math.abs(dx);
+          const absY = Math.abs(dy);
+          const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.25;
+          if (this.motionTrail.length >= 2 && mag >= swipeThresh && dominant) {
+            const dir = absX > absY ? (dx > 0 ? "RIGHT" : "LEFT") : dy > 0 ? "DOWN" : "UP";
+            this._emit(dir, Math.min(0.96, 0.65 + conf * 0.3), "MOTION");
+            this.motionTrail = [];
           }
         }
       }
@@ -739,6 +762,69 @@ class GestureEngine {
   // -------------------------------------------------------------------------
   // Canvas Overlay Visuals
   // -------------------------------------------------------------------------
+
+  _getZoneDirection(nx, ny) {
+    // nx, ny in [0..1] mirrored camera coordinates; center deadzone scales with sensitivity
+    const dx = nx - 0.5;
+    const dy = ny - 0.5;
+    const deadzone = [0.22, 0.19, 0.16, 0.13, 0.10][this.sensitivity - 1];
+    const r = Math.hypot(dx, dy);
+    if (r < deadzone) return null;
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const label = absX > absY ? (dx > 0 ? "RIGHT" : "LEFT") : dy > 0 ? "DOWN" : "UP";
+    const conf = Math.min(0.98, 0.62 + (r - deadzone) * 1.15);
+    return { label, confidence: conf };
+  }
+
+  _drawZoneGuide() {
+    const ctx = this.ctx;
+    const cw = this.canvas.width;
+    const ch = this.canvas.height;
+    const cx = cw / 2;
+    const cy = ch / 2;
+    const deadzone = [0.22, 0.19, 0.16, 0.13, 0.10][this.sensitivity - 1];
+    const r = Math.min(cw, ch) * deadzone;
+    const accent =
+      getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#22f3a8";
+    const active = this.lastZoneDir && this.lastLandmarks ? this.lastZoneDir.label : null;
+
+    ctx.save();
+    // Diagonal X separating UP / DOWN / LEFT / RIGHT wedges
+    ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+    ctx.lineWidth = 1;
+    ctx.setLineDash([5, 5]);
+    ctx.beginPath();
+    ctx.moveTo(0, 0);
+    ctx.lineTo(cw, ch);
+    ctx.moveTo(cw, 0);
+    ctx.lineTo(0, ch);
+    ctx.stroke();
+
+    // Neutral center circle
+    ctx.setLineDash([]);
+    ctx.beginPath();
+    ctx.arc(cx, cy, r, 0, Math.PI * 2);
+    ctx.strokeStyle = active ? "rgba(255,255,255,0.22)" : accent;
+    ctx.lineWidth = 1.5;
+    ctx.stroke();
+
+    // Highlight active wedge label
+    const labels = [
+      { key: "UP", text: "▲", x: cx, y: 18 },
+      { key: "DOWN", text: "▼", x: cx, y: ch - 18 },
+      { key: "LEFT", text: "◀", x: 18, y: cy },
+      { key: "RIGHT", text: "▶", x: cw - 18, y: cy },
+    ];
+    ctx.font = "bold 13px system-ui, sans-serif";
+    ctx.textAlign = "center";
+    ctx.textBaseline = "middle";
+    for (const item of labels) {
+      ctx.fillStyle = active === item.key ? accent : "rgba(255,255,255,0.38)";
+      ctx.fillText(item.text, item.x, item.y);
+    }
+    ctx.restore();
+  }
 
   _drawHandSkeleton(lms) {
     const ctx = this.ctx;
