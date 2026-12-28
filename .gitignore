@@ -4,6 +4,8 @@ data/app_profile/
 data/chrome_profile/
 data/edge_profile/
 data/camera_debug.log
+data/launch.log
+data/server.port
 .vscode/
 .DS_Store
 Thumbs.db

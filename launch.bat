@@ -1,8 +1,12 @@
 @echo off
 cd /d "%~dp0"
-where pythonw >nul 2>nul
-if %errorlevel%==0 (
-    start "" pythonw app.py
+if exist "C:\Python315\pythonw.exe" (
+    start "" "C:\Python315\pythonw.exe" "%~dp0app.py"
 ) else (
-    python app.py
+    where pythonw >nul 2>nul
+    if %errorlevel%==0 (
+        start "" pythonw "%~dp0app.py"
+    ) else (
+        python "%~dp0app.py"
+    )
 )
