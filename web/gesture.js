@@ -50,10 +50,13 @@ class GestureEngine {
 
     // Cooldown & smoothing
     this.lastTriggerAt = 0;
-    this.cooldownMs = 310;
+    this.lastTriggerDir = null;
+    this.cooldownMs = 250;
+    this.sameDirCooldownMs = 460;
     this.lastPoseLabel = null;
     this.poseStreak = 0;
     this.arrowFlash = null;
+    this.lastPointVec = null;
 
     // Trainable k-NN AI Model
     this.samples = []; // { label, vec, source }
@@ -258,8 +261,8 @@ class GestureEngine {
         hands.setOptions({
           maxNumHands: 1,
           modelComplexity: 0,
-          minDetectionConfidence: 0.55,
-          minTrackingConfidence: 0.5,
+          minDetectionConfidence: 0.48,
+          minTrackingConfidence: 0.45,
         });
         hands.onResults((results) => this._onMediaPipeResults(results));
         this.mpHands = hands;
@@ -316,6 +319,55 @@ class GestureEngine {
   }
 
   // -------------------------------------------------------------------------
+  // Zero-Training AI Hand Direction Classifier (Index Pointing / Palm Tilt)
+  // -------------------------------------------------------------------------
+
+  _classifyPointDirection(lms) {
+    // Detect extended fingers relative to MCP/PIP joints (y increases downward)
+    const wrist = lms[0];
+    const dist = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const scale = Math.max(0.02, dist(wrist, lms[9]));
+
+    const indexExtended = dist(wrist, lms[8]) > dist(wrist, lms[6]) * 1.16;
+    const middleExtended = dist(wrist, lms[12]) > dist(wrist, lms[10]) * 1.15;
+    const ringExtended = dist(wrist, lms[16]) > dist(wrist, lms[14]) * 1.15;
+    const pinkyExtended = dist(wrist, lms[20]) > dist(wrist, lms[18]) * 1.15;
+
+    const extCount =
+      (indexExtended ? 1 : 0) +
+      (middleExtended ? 1 : 0) +
+      (ringExtended ? 1 : 0) +
+      (pinkyExtended ? 1 : 0);
+
+    // Direction vector from index MCP (5) -> index tip (8) OR wrist (0) -> middle tip (12)
+    const base = indexExtended && extCount <= 2 ? lms[5] : wrist;
+    const tip = indexExtended && extCount <= 2 ? lms[8] : lms[12];
+    const dx = (tip.x - base.x) / scale;
+    const dy = (tip.y - base.y) / scale;
+    const mag = Math.hypot(dx, dy);
+
+    this.lastPointVec = { base, tip, dx, dy, extCount };
+
+    // Require clear directional intent (avoid neutral center jitter)
+    const minLen = indexExtended && extCount <= 2 ? 0.58 : 1.05;
+    if (mag < minLen) return null;
+
+    const absX = Math.abs(dx);
+    const absY = Math.abs(dy);
+    const dominance = Math.max(absX, absY) / Math.max(0.01, Math.min(absX, absY));
+    if (dominance < 1.35) return null;
+
+    let label;
+    if (absX > absY) {
+      label = dx > 0 ? "RIGHT" : "LEFT";
+    } else {
+      label = dy > 0 ? "DOWN" : "UP";
+    }
+    const conf = Math.min(0.98, 0.58 + (mag / (minLen * 1.9)) * 0.25 + Math.min(0.15, (dominance - 1.35) * 0.08));
+    return { label, confidence: conf };
+  }
+
+  // -------------------------------------------------------------------------
   // MediaPipe 21-Landmark Hand Tracking
   // -------------------------------------------------------------------------
 
@@ -324,7 +376,9 @@ class GestureEngine {
     const lms = results.multiHandLandmarks && results.multiHandLandmarks[0];
     if (!lms) {
       this.lastLandmarks = null;
+      this.lastPointVec = null;
       this.palmHistory = [];
+      this.poseStreak = 0;
       this.onConfidence(0);
       return;
     }
@@ -337,14 +391,14 @@ class GestureEngine {
     const feat = this._extractLandmarkFeatures(mirrored);
     this.lastFeatureVec = { vec: feat, source: "landmark" };
 
-    // 1) Custom trained k-NN Pose Classification (when enabled)
+    // 1) Custom trained k-NN Pose Classification (highest priority when trained)
     if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.modelTrained) {
       const pred = this.predict(feat, "landmark");
-      if (pred && pred.confidence >= 0.62) {
+      if (pred && pred.confidence >= 0.58) {
         this.onConfidence(Math.round(pred.confidence * 100));
         if (pred.label === this.lastPoseLabel) {
           this.poseStreak++;
-          if (this.poseStreak === 3) {
+          if (this.poseStreak === 2) {
             this._emit(pred.label, pred.confidence, "AI POSE");
           }
         } else {
@@ -357,14 +411,31 @@ class GestureEngine {
       }
     }
 
-    // 2) Swipe detection via palm / index-tip trajectory
+    // 2) Built-in Zero-Training Hand/Finger Pointing Direction (UP / DOWN / LEFT / RIGHT)
+    if (this.gestureMode === "pose" || this.gestureMode === "hybrid") {
+      const point = this._classifyPointDirection(mirrored);
+      if (point) {
+        this.onConfidence(Math.round(point.confidence * 100));
+        if (point.label === this.lastPoseLabel) {
+          this.poseStreak++;
+          if (this.poseStreak === 3) {
+            this._emit(point.label, point.confidence, "HAND DIR");
+            this.poseStreak = 0;
+          }
+        } else {
+          this.lastPoseLabel = point.label;
+          this.poseStreak = 1;
+        }
+      }
+    }
+
+    // 3) Swipe detection via palm / index-tip trajectory (slide hand UP / DOWN / LEFT / RIGHT)
     if (this.gestureMode === "swipe" || this.gestureMode === "hybrid") {
       const now = performance.now();
-      // Average wrist + middle MCP + index tip for super stable center
       const px = (mirrored[0].x + mirrored[9].x + mirrored[8].x) / 3;
       const py = (mirrored[0].y + mirrored[9].y + mirrored[8].y) / 3;
       this.palmHistory.push({ x: px, y: py, t: now });
-      while (this.palmHistory.length > 0 && now - this.palmHistory[0].t > 260) {
+      while (this.palmHistory.length > 0 && now - this.palmHistory[0].t > 280) {
         this.palmHistory.shift();
       }
 
@@ -375,21 +446,17 @@ class GestureEngine {
         const dy = last.y - first.y;
         const mag = Math.hypot(dx, dy);
 
-        // Threshold scales cleanly with sensitivity slider (1..5)
-        const thresh = [0.22, 0.175, 0.135, 0.10, 0.072][this.sensitivity - 1];
-        const conf = Math.min(1, mag / (thresh * 1.6));
+        // Tuned threshold: natural hand flicks trigger reliably without needing giant swings
+        const thresh = [0.19, 0.145, 0.11, 0.082, 0.058][this.sensitivity - 1];
+        const conf = Math.min(1, mag / (thresh * 1.45));
         this.onConfidence(Math.round(conf * 100));
 
-        if (mag >= thresh) {
-          const dir =
-            Math.abs(dx) > Math.abs(dy)
-              ? dx > 0
-                ? "RIGHT"
-                : "LEFT"
-              : dy > 0
-                ? "DOWN"
-                : "UP";
-          this._emit(dir, Math.min(0.99, 0.68 + conf * 0.31), "SWIPE");
+        const absX = Math.abs(dx);
+        const absY = Math.abs(dy);
+        const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.2;
+        if (mag >= thresh && dominant) {
+          const dir = absX > absY ? (dx > 0 ? "RIGHT" : "LEFT") : dy > 0 ? "DOWN" : "UP";
+          this._emit(dir, Math.min(0.99, 0.72 + conf * 0.27), "SWIPE");
           this.palmHistory = [{ x: last.x, y: last.y, t: now }];
         }
       }
@@ -531,8 +598,10 @@ class GestureEngine {
 
   _emit(label, confidence, source) {
     const now = performance.now();
-    if (now - this.lastTriggerAt < this.cooldownMs) return;
+    const waitMs = label === this.lastTriggerDir ? this.sameDirCooldownMs : this.cooldownMs;
+    if (now - this.lastTriggerAt < waitMs) return;
     this.lastTriggerAt = now;
+    this.lastTriggerDir = label;
     this.arrowFlash = { label, until: now + 380 };
     this.onGesture(label, confidence, source);
   }
@@ -690,12 +759,24 @@ class GestureEngine {
       ctx.stroke();
     }
 
+    // Highlight pointing vector arrow from base -> fingertip
+    if (this.lastPointVec) {
+      ctx.strokeStyle = "#ffffff";
+      ctx.lineWidth = 3;
+      ctx.shadowColor = accent;
+      ctx.shadowBlur = 10;
+      ctx.beginPath();
+      ctx.moveTo(this.lastPointVec.base.x * cw, this.lastPointVec.base.y * ch);
+      ctx.lineTo(this.lastPointVec.tip.x * cw, this.lastPointVec.tip.y * ch);
+      ctx.stroke();
+    }
+
     ctx.shadowBlur = 0;
     for (let i = 0; i < lms.length; i++) {
       const isTip = [4, 8, 12, 16, 20].includes(i);
       ctx.fillStyle = isTip ? "#ffffff" : accent;
       ctx.beginPath();
-      ctx.arc(lms[i].x * cw, lms[i].y * ch, isTip ? 4.2 : 2.6, 0, Math.PI * 2);
+      ctx.arc(lms[i].x * cw, lms[i].y * ch, isTip ? 4.4 : 2.6, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.restore();
