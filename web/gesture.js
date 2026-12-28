@@ -469,23 +469,17 @@ class GestureEngine {
     const posture = this._analyzeHandPosture(mirrored);
     this.handPosture = posture.name;
 
-    // Fist resets buffers cleanly (acts as a neutral clutch to reposition hand!)
-    if (posture.name === "FIST") {
-      this.palmHistory = [];
-      this.lastZoneDir = null;
-      this.lastPointVec = null;
-      this.openPalmHoldStart = 0;
-      this.onConfidence(10);
-      return;
-    }
-
-    // Track hand anchor (blend palm center + index fingertip for ultra-responsive steering)
-    const hx = mirrored[9].x * 0.55 + mirrored[8].x * 0.45;
-    const hy = mirrored[9].y * 0.55 + mirrored[8].y * 0.45;
-    this.lastZoneDir = this._getZoneDirection(hx, hy);
+    // Track ONLY the index finger (landmarks 5 -> 6 -> 7 -> 8) so curled fingers never interfere
+    const indexTip = mirrored[8];
+    const indexPip = mirrored[6];
+    const indexMcp = mirrored[5];
+    const wrist = mirrored[0];
+    const dist2 = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+    const indexExtended = dist2(wrist, indexTip) > dist2(wrist, indexPip) * 1.12;
 
     // Hold OPEN PALM ("Hi!") inside the center circle for 550ms to toggle Pause
-    if (posture.name === "OPEN PALM" && !this.lastZoneDir) {
+    const palmZone = this._getZoneDirection(mirrored[9].x, mirrored[9].y);
+    if (posture.name === "OPEN PALM" && !palmZone) {
       const now = performance.now();
       if (!this.openPalmHoldStart) this.openPalmHoldStart = now;
       if (now - this.openPalmHoldStart >= 550) {
@@ -495,6 +489,28 @@ class GestureEngine {
       }
     } else {
       this.openPalmHoldStart = 0;
+    }
+
+    // If index finger is curled down (fist / resting), act as neutral clutch (zero turns)
+    if (!indexExtended) {
+      this.palmHistory = [];
+      this.lastZoneDir = null;
+      this.lastPointVec = null;
+      this.handPosture = posture.name === "FIST" ? "FIST" : "INDEX CURLED";
+      this.onConfidence(10);
+      return;
+    }
+
+    this.handPosture = "INDEX LOCK";
+
+    // Index fingertip controls 4-zone position steering directly
+    this.lastZoneDir = this._getZoneDirection(indexTip.x, indexTip.y);
+
+    // Update index fingertip motion trail (used for both drawing & swipes)
+    const now = performance.now();
+    this.palmHistory.push({ x: indexTip.x, y: indexTip.y, t: now });
+    while (this.palmHistory.length > 0 && now - this.palmHistory[0].t > 320) {
+      this.palmHistory.shift();
     }
 
     // Extract normalized 42-D feature vector for k-NN AI model
@@ -521,40 +537,8 @@ class GestureEngine {
       }
     }
 
-    // 2) Intuitive 4-Zone Hand Position Control (place hand in TOP / BOTTOM / LEFT / RIGHT wedge)
-    if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.lastZoneDir) {
-      this.onConfidence(Math.round(this.lastZoneDir.confidence * 100));
-      this._emit(this.lastZoneDir.label, this.lastZoneDir.confidence, "ZONE");
-    }
-
-    // 3) Built-in Zero-Training Hand/Finger Pointing Direction (UP / DOWN / LEFT / RIGHT)
-    if (this.gestureMode === "pose" || this.gestureMode === "hybrid") {
-      const point = this._classifyPointDirection(mirrored);
-      if (point) {
-        this.onConfidence(Math.round(point.confidence * 100));
-        if (point.label === this.lastPoseLabel) {
-          this.poseStreak++;
-          if (this.poseStreak === 2) {
-            this._emit(point.label, point.confidence, "HAND DIR");
-            this.poseStreak = 0;
-          }
-        } else {
-          this.lastPoseLabel = point.label;
-          this.poseStreak = 1;
-        }
-      }
-    }
-
-    // 4) Swipe detection via palm / index-tip trajectory (slide hand UP / DOWN / LEFT / RIGHT)
+    // 2) Index Fingertip Swipe Detection (slide ONLY your index finger UP / DOWN / LEFT / RIGHT)
     if (this.gestureMode === "swipe" || this.gestureMode === "hybrid") {
-      const now = performance.now();
-      const px = (mirrored[0].x + mirrored[9].x + mirrored[8].x) / 3;
-      const py = (mirrored[0].y + mirrored[9].y + mirrored[8].y) / 3;
-      this.palmHistory.push({ x: px, y: py, t: now });
-      while (this.palmHistory.length > 0 && now - this.palmHistory[0].t > 280) {
-        this.palmHistory.shift();
-      }
-
       if (this.palmHistory.length >= 2) {
         const first = this.palmHistory[0];
         const last = this.palmHistory[this.palmHistory.length - 1];
@@ -562,8 +546,7 @@ class GestureEngine {
         const dy = last.y - first.y;
         const mag = Math.hypot(dx, dy);
 
-        // Tuned threshold: natural hand flicks trigger reliably without needing giant swings
-        const thresh = [0.19, 0.145, 0.11, 0.082, 0.058][this.sensitivity - 1];
+        const thresh = [0.18, 0.135, 0.10, 0.075, 0.052][this.sensitivity - 1];
         const conf = Math.min(1, mag / (thresh * 1.45));
         this.onConfidence(Math.round(conf * 100));
 
@@ -572,8 +555,34 @@ class GestureEngine {
         const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.2;
         if (mag >= thresh && dominant) {
           const dir = absX > absY ? (dx > 0 ? "RIGHT" : "LEFT") : dy > 0 ? "DOWN" : "UP";
-          this._emit(dir, Math.min(0.99, 0.72 + conf * 0.27), "SWIPE", true);
+          this._emit(dir, Math.min(0.99, 0.74 + conf * 0.25), "INDEX SWIPE", true);
           this.palmHistory = [{ x: last.x, y: last.y, t: now }];
+          return;
+        }
+      }
+    }
+
+    // 3) Index Finger 4-Zone Position Control (move index tip into TOP / BOTTOM / LEFT / RIGHT)
+    if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.lastZoneDir) {
+      this.onConfidence(Math.round(this.lastZoneDir.confidence * 100));
+      this._emit(this.lastZoneDir.label, this.lastZoneDir.confidence, "INDEX ZONE");
+    }
+
+    // 4) Index Finger Pointing Angle (index MCP -> index tip)
+    if (this.gestureMode === "pose" || this.gestureMode === "hybrid") {
+      const point = this._classifyPointDirection(mirrored);
+      this.lastPointVec = { base: indexMcp, tip: indexTip };
+      if (point) {
+        this.onConfidence(Math.round(point.confidence * 100));
+        if (point.label === this.lastPoseLabel) {
+          this.poseStreak++;
+          if (this.poseStreak === 2) {
+            this._emit(point.label, point.confidence, "INDEX DIR");
+            this.poseStreak = 0;
+          }
+        } else {
+          this.lastPoseLabel = point.label;
+          this.poseStreak = 1;
         }
       }
     }
@@ -971,40 +980,66 @@ class GestureEngine {
     const cw = this.canvas.width;
     const ch = this.canvas.height;
     const accent = getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#22f3a8";
+    const indexEdges = new Set(["5-6", "6-7", "7-8"]);
 
     ctx.save();
-    ctx.strokeStyle = accent;
-    ctx.lineWidth = 2.5;
-    ctx.shadowColor = accent;
-    ctx.shadowBlur = 8;
-
+    // Dim non-index skeleton softly so focus stays locked on index finger
     for (const [a, b] of HAND_CONNECTIONS) {
+      const key = `${a}-${b}`;
+      if (indexEdges.has(key)) continue;
+      ctx.strokeStyle = "rgba(255, 255, 255, 0.18)";
+      ctx.lineWidth = 1.2;
+      ctx.shadowBlur = 0;
       ctx.beginPath();
       ctx.moveTo(lms[a].x * cw, lms[a].y * ch);
       ctx.lineTo(lms[b].x * cw, lms[b].y * ch);
       ctx.stroke();
     }
 
-    // Highlight pointing vector arrow from base -> fingertip
-    if (this.lastPointVec) {
+    // Highlight index finger bone chain brightly (5 -> 6 -> 7 -> 8)
+    ctx.strokeStyle = accent;
+    ctx.lineWidth = 3.5;
+    ctx.shadowColor = accent;
+    ctx.shadowBlur = 12;
+    ctx.beginPath();
+    ctx.moveTo(lms[5].x * cw, lms[5].y * ch);
+    ctx.lineTo(lms[6].x * cw, lms[6].y * ch);
+    ctx.lineTo(lms[7].x * cw, lms[7].y * ch);
+    ctx.lineTo(lms[8].x * cw, lms[8].y * ch);
+    ctx.stroke();
+
+    // Index fingertip glowing ribbon trail
+    if (this.palmHistory.length >= 2) {
+      ctx.lineWidth = 2.6;
+      ctx.lineCap = "round";
       ctx.strokeStyle = "#ffffff";
-      ctx.lineWidth = 3;
       ctx.shadowColor = accent;
       ctx.shadowBlur = 10;
       ctx.beginPath();
-      ctx.moveTo(this.lastPointVec.base.x * cw, this.lastPointVec.base.y * ch);
-      ctx.lineTo(this.lastPointVec.tip.x * cw, this.lastPointVec.tip.y * ch);
+      this.palmHistory.forEach((p, idx) => {
+        if (idx === 0) ctx.moveTo(p.x * cw, p.y * ch);
+        else ctx.lineTo(p.x * cw, p.y * ch);
+      });
       ctx.stroke();
     }
 
+    // Draw glowing targeting reticle on Index Fingertip ONLY (landmark 8)
+    const tipX = lms[8].x * cw;
+    const tipY = lms[8].y * ch;
+    const locked = this.handPosture === "INDEX LOCK";
+    ctx.shadowColor = locked ? accent : "transparent";
+    ctx.shadowBlur = locked ? 14 : 0;
+    ctx.strokeStyle = locked ? accent : "rgba(255,255,255,0.45)";
+    ctx.lineWidth = 2;
+    ctx.beginPath();
+    ctx.arc(tipX, tipY, locked ? 10 : 7, 0, Math.PI * 2);
+    ctx.stroke();
+
     ctx.shadowBlur = 0;
-    for (let i = 0; i < lms.length; i++) {
-      const isTip = [4, 8, 12, 16, 20].includes(i);
-      ctx.fillStyle = isTip ? "#ffffff" : accent;
-      ctx.beginPath();
-      ctx.arc(lms[i].x * cw, lms[i].y * ch, isTip ? 4.4 : 2.6, 0, Math.PI * 2);
-      ctx.fill();
-    }
+    ctx.fillStyle = locked ? "#ffffff" : "rgba(255,255,255,0.5)";
+    ctx.beginPath();
+    ctx.arc(tipX, tipY, 4.2, 0, Math.PI * 2);
+    ctx.fill();
     ctx.restore();
   }
 
