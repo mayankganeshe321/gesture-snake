@@ -52,14 +52,17 @@ class GestureEngine {
     this.motionTrail = [];
     this.lastMotionVec = { dx: 0, dy: 0, energy: 0 };
 
-    // Cooldown, reversal suppression & CV telemetry
+    // Cooldown, stability lock, reversal suppression & CV telemetry
     this.lastTriggerAt = 0;
     this.lastTriggerDir = null;
+    this.lastLockedDir = null;
+    this.candidateDir = null;
+    this.candidateStreak = 0;
     this.lastSwipeDir = null;
     this.lastSwipeAt = 0;
-    this.cooldownMs = 240;
-    this.sameDirCooldownMs = 460;
-    this.reversalBlockMs = 360;
+    this.cooldownMs = 260;
+    this.sameDirCooldownMs = 600;
+    this.reversalBlockMs = 420;
     this.lastPoseLabel = null;
     this.poseStreak = 0;
     this.arrowFlash = null;
@@ -399,7 +402,8 @@ class GestureEngine {
   }
 
   _smoothLandmarksEMA(raw) {
-    // Adaptive exponential smoothing: calmer when still, snappier during fast moves
+    // Statue-stable adaptive EMA with deadzone freeze:
+    // Micro-jitter (< 0.008) is completely frozen so holding still produces ZERO wobble.
     if (!this.smoothLandmarks || this.smoothLandmarks.length !== raw.length) {
       this.smoothLandmarks = raw.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
       return this.smoothLandmarks;
@@ -407,7 +411,8 @@ class GestureEngine {
     for (let i = 0; i < raw.length; i++) {
       const prev = this.smoothLandmarks[i];
       const delta = Math.hypot(raw[i].x - prev.x, raw[i].y - prev.y);
-      const a = delta > 0.045 ? 0.72 : delta > 0.015 ? 0.48 : 0.28;
+      if (delta < 0.008) continue; // freeze micro-jitter completely
+      const a = delta > 0.06 ? 0.62 : delta > 0.025 ? 0.34 : 0.18;
       prev.x += (raw[i].x - prev.x) * a;
       prev.y += (raw[i].y - prev.y) * a;
       prev.z += ((raw[i].z || 0) - prev.z) * a;
@@ -520,11 +525,12 @@ class GestureEngine {
     // 1) Custom trained k-NN Pose Classification (highest priority when trained)
     if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.modelTrained) {
       const pred = this.predict(feat, "landmark");
-      if (pred && pred.confidence >= 0.58) {
+      if (pred && pred.confidence >= 0.64) {
         this.onConfidence(Math.round(pred.confidence * 100));
         if (pred.label === this.lastPoseLabel) {
           this.poseStreak++;
-          if (this.poseStreak === 2) {
+          if (this.poseStreak === 4 && pred.label !== this.lastLockedDir) {
+            this.lastLockedDir = pred.label;
             this._emit(pred.label, pred.confidence, "AI POSE");
           }
         } else {
@@ -537,53 +543,75 @@ class GestureEngine {
       }
     }
 
-    // 2) Index Fingertip Swipe Detection (slide ONLY your index finger UP / DOWN / LEFT / RIGHT)
+    // 2) Deliberate Index Fingertip Swipe (requires real displacement + velocity)
     if (this.gestureMode === "swipe" || this.gestureMode === "hybrid") {
-      if (this.palmHistory.length >= 2) {
+      if (this.palmHistory.length >= 3) {
         const first = this.palmHistory[0];
         const last = this.palmHistory[this.palmHistory.length - 1];
+        const dtSec = Math.max(0.05, (last.t - first.t) / 1000);
         const dx = last.x - first.x;
         const dy = last.y - first.y;
         const mag = Math.hypot(dx, dy);
+        const speed = mag / dtSec;
 
-        const thresh = [0.18, 0.135, 0.10, 0.075, 0.052][this.sensitivity - 1];
-        const conf = Math.min(1, mag / (thresh * 1.45));
-        this.onConfidence(Math.round(conf * 100));
-
+        const thresh = [0.22, 0.175, 0.14, 0.11, 0.085][this.sensitivity - 1];
+        const minSpeed = [0.65, 0.55, 0.45, 0.36, 0.28][this.sensitivity - 1];
         const absX = Math.abs(dx);
         const absY = Math.abs(dy);
-        const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.2;
-        if (mag >= thresh && dominant) {
+        const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.45;
+        const conf = Math.min(1, mag / (thresh * 1.5));
+
+        if (mag >= thresh && speed >= minSpeed && dominant) {
           const dir = absX > absY ? (dx > 0 ? "RIGHT" : "LEFT") : dy > 0 ? "DOWN" : "UP";
-          this._emit(dir, Math.min(0.99, 0.74 + conf * 0.25), "INDEX SWIPE", true);
+          this.onConfidence(Math.round(Math.min(1, 0.72 + conf * 0.27) * 100));
+          this.lastLockedDir = dir;
+          this.candidateDir = dir;
+          this.candidateStreak = 0;
+          this._emit(dir, Math.min(0.99, 0.76 + conf * 0.23), "INDEX SWIPE", true);
           this.palmHistory = [{ x: last.x, y: last.y, t: now }];
           return;
         }
       }
+      if (this.gestureMode === "swipe") {
+        // In pure Swipe mode, holding still fires ZERO events!
+        this.onConfidence(0);
+        return;
+      }
     }
 
-    // 3) Index Finger 4-Zone Position Control (move index tip into TOP / BOTTOM / LEFT / RIGHT)
-    if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.lastZoneDir) {
-      this.onConfidence(Math.round(this.lastZoneDir.confidence * 100));
-      this._emit(this.lastZoneDir.label, this.lastZoneDir.confidence, "INDEX ZONE");
-    }
-
-    // 4) Index Finger Pointing Angle (index MCP -> index tip)
+    // 3) Statue-Stable 4-Zone Steering (fires ONLY on a stable direction CHANGE)
+    //    Single source of truth — never fights with INDEX DIR angle jitter!
     if (this.gestureMode === "pose" || this.gestureMode === "hybrid") {
-      const point = this._classifyPointDirection(mirrored);
-      this.lastPointVec = { base: indexMcp, tip: indexTip };
-      if (point) {
-        this.onConfidence(Math.round(point.confidence * 100));
-        if (point.label === this.lastPoseLabel) {
-          this.poseStreak++;
-          if (this.poseStreak === 2) {
-            this._emit(point.label, point.confidence, "INDEX DIR");
-            this.poseStreak = 0;
-          }
-        } else {
-          this.lastPoseLabel = point.label;
-          this.poseStreak = 1;
+      if (!this.lastZoneDir) {
+        // Returned to neutral center: unlock so next move fires cleanly
+        this.candidateDir = null;
+        this.candidateStreak = 0;
+        this.lastLockedDir = null;
+        this.onConfidence(0);
+        return;
+      }
+
+      const targetDir = this.lastZoneDir.label;
+      if (targetDir === this.lastLockedDir) {
+        // Finger is sitting still in the already-active direction -> STAY ROCK SOLID!
+        this.candidateDir = targetDir;
+        this.candidateStreak = 0;
+        this.onConfidence(Math.round(this.lastZoneDir.confidence * 100));
+        return;
+      }
+
+      // Require 5 consecutive stable frames (~160ms) before switching direction
+      if (targetDir === this.candidateDir) {
+        this.candidateStreak++;
+        if (this.candidateStreak >= 5) {
+          this.lastLockedDir = targetDir;
+          this.candidateStreak = 0;
+          this.onConfidence(Math.round(this.lastZoneDir.confidence * 100));
+          this._emit(targetDir, this.lastZoneDir.confidence, "INDEX ZONE");
         }
+      } else {
+        this.candidateDir = targetDir;
+        this.candidateStreak = 1;
       }
     }
   }
@@ -882,16 +910,24 @@ class GestureEngine {
   // -------------------------------------------------------------------------
 
   _getZoneDirection(nx, ny) {
-    // nx, ny in [0..1] mirrored camera coordinates; center deadzone scales with sensitivity
+    // Strict 4-zone wedges with hysteresis margin so diagonals never flicker
     const dx = nx - 0.5;
     const dy = ny - 0.5;
-    const deadzone = [0.22, 0.19, 0.16, 0.13, 0.10][this.sensitivity - 1];
+    const deadzone = [0.24, 0.21, 0.18, 0.15, 0.12][this.sensitivity - 1];
     const r = Math.hypot(dx, dy);
     if (r < deadzone) return null;
     const absX = Math.abs(dx);
     const absY = Math.abs(dy);
+    const dominance = Math.max(absX, absY) / Math.max(0.01, Math.min(absX, absY));
+    // Diagonal dead-band: keep locked direction if hovering near the 45° border
+    if (dominance < 1.35) {
+      if (this.lastLockedDir) {
+        return { label: this.lastLockedDir, confidence: 0.72 };
+      }
+      return null;
+    }
     const label = absX > absY ? (dx > 0 ? "RIGHT" : "LEFT") : dy > 0 ? "DOWN" : "UP";
-    const conf = Math.min(0.98, 0.62 + (r - deadzone) * 1.15);
+    const conf = Math.min(0.98, 0.65 + (r - deadzone) * 1.1);
     return { label, confidence: conf };
   }
 
@@ -901,7 +937,7 @@ class GestureEngine {
     const ch = this.canvas.height;
     const cx = cw / 2;
     const cy = ch / 2;
-    const deadzone = [0.22, 0.19, 0.16, 0.13, 0.10][this.sensitivity - 1];
+    const deadzone = [0.24, 0.21, 0.18, 0.15, 0.12][this.sensitivity - 1];
     const r = Math.min(cw, ch) * deadzone;
     const accent =
       getComputedStyle(document.documentElement).getPropertyValue("--accent").trim() || "#22f3a8";
