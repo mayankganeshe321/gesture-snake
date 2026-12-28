@@ -277,19 +277,15 @@ def focus_existing_window() -> bool:
 def launch_desktop_window(url: str) -> subprocess.Popen | None:
     exe = find_browser_app_exe()
     if exe:
-        browser_tag = "chrome_profile" if "chrome" in exe.lower() else "edge_profile"
-        profile_dir = APP_DIR / "data" / browser_tag
-        profile_dir.mkdir(parents=True, exist_ok=True)
+        # Use the user's normal Chrome/Edge profile so app windows always open
+        # immediately without custom profile locks and reuse existing webcam permissions.
         args = [
             exe,
             f"--app={url}",
             "--new-window",
             "--window-size=1220,800",
-            "--window-position=120,60",
+            "--window-position=100,40",
             "--disable-features=Translate",
-            "--no-first-run",
-            "--no-default-browser-check",
-            f"--user-data-dir={profile_dir}",
         ]
         try:
             log_launch(f"Launching window: {exe} {url}")
