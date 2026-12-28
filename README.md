@@ -1,6 +1,13 @@
-# Gesture Snake — Modern AI Hand-Gesture Desktop Game
+<p align="center">
+  <img src="assets/snake_icon.png" alt="Gesture Snake Logo" width="128" height="128" />
+</p>
 
-A sleek, dynamic modern Snake desktop application with **real-time webcam hand gesture control**, a **built-in trainable AI gesture model (k-NN)**, **4 live themes** (including classic Nokia 3310 LCD), particle effects, combo multipliers, and persistent high scores.
+<h1 align="center">Gesture Snake</h1>
+
+<p align="center">
+  <strong>Modern AI Hand-Gesture Desktop Game</strong><br />
+  Real-time webcam hand gesture control &bull; Built-in trainable k-NN AI model &bull; 4 live themes (including classic Nokia 3310 LCD) &bull; Particle effects, combo multipliers &amp; persistent high scores
+</p>
 
 ## Launch
 
