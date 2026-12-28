@@ -1,6 +1,9 @@
 __pycache__/
 *.py[cod]
 data/app_profile/
+data/chrome_profile/
+data/edge_profile/
+data/camera_debug.log
 .vscode/
 .DS_Store
 Thumbs.db

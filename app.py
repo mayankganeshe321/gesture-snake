@@ -167,6 +167,18 @@ class AppHandler(SimpleHTTPRequestHandler):
             self._send_json({"ok": True, "path": str(MODEL_FILE)})
             return
 
+        if parsed.path == "/api/log":
+            payload = self._read_json() or {}
+            try:
+                log_file = DATA_DIR / "camera_debug.log"
+                line = f"[{time.strftime('%Y-%m-%d %H:%M:%S')}] {json.dumps(payload)}\n"
+                with log_file.open("a", encoding="utf-8") as f:
+                    f.write(line)
+            except Exception:
+                pass
+            self._send_json({"ok": True})
+            return
+
         if parsed.path == "/api/shutdown":
             self._send_json({"ok": True})
             threading.Thread(target=self.server.shutdown, daemon=True).start()
@@ -175,29 +187,30 @@ class AppHandler(SimpleHTTPRequestHandler):
         self._send_json({"ok": False, "error": "Not found"}, 404)
 
     def end_headers(self) -> None:
-        # Ensure crisp reloads and local asset caching behavior
-        if not self.path.startswith("/api/"):
-            self.send_header("Cache-Control", "no-cache")
+        # Always serve fresh local assets so updates apply immediately
+        self.send_header("Cache-Control", "no-store, must-revalidate")
         super().end_headers()
 
 
 def find_browser_app_exe() -> str | None:
+    # Prefer Google Chrome if available (great WebRTC/Studio Effects webcam support)
     candidates = [
-        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
-        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
         r"C:\Program Files\Google\Chrome\Application\chrome.exe",
         r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
+        r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe",
+        r"C:\Program Files\Microsoft\Edge\Application\msedge.exe",
     ]
     for path in candidates:
         if os.path.exists(path):
             return path
-    return shutil.which("msedge") or shutil.which("chrome")
+    return shutil.which("chrome") or shutil.which("msedge")
 
 
 def launch_desktop_window(url: str) -> subprocess.Popen | None:
     exe = find_browser_app_exe()
     if exe:
-        profile_dir = APP_DIR / "data" / "app_profile"
+        browser_tag = "chrome_profile" if "chrome" in exe.lower() else "edge_profile"
+        profile_dir = APP_DIR / "data" / browser_tag
         profile_dir.mkdir(parents=True, exist_ok=True)
         args = [
             exe,

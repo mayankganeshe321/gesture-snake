@@ -94,20 +94,87 @@ class GestureEngine {
     return counts;
   }
 
+  _logDebug(event, details = {}) {
+    fetch("/api/log", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ event, ...details, ua: navigator.userAgent.slice(0, 80) }),
+    }).catch(() => {});
+  }
+
+  async _openCameraStream() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw Object.assign(new Error("WebRTC getUserMedia not supported in this context"), {
+        name: "UnsupportedError",
+      });
+    }
+
+    const attempts = [
+      { video: { width: { ideal: 640 }, height: { ideal: 480 } }, audio: false },
+      { video: true, audio: false },
+    ];
+
+    let lastErr = null;
+    for (const constraints of attempts) {
+      try {
+        return await navigator.mediaDevices.getUserMedia(constraints);
+      } catch (err) {
+        lastErr = err;
+        this._logDebug("getUserMedia_retry", {
+          constraints,
+          errName: err?.name,
+          errMsg: err?.message,
+        });
+        // Stop retrying if permission was explicitly denied
+        if (err?.name === "NotAllowedError" || err?.name === "PermissionDeniedError") {
+          break;
+        }
+      }
+    }
+
+    // Try opening each enumerated videoinput device directly (helps Windows Studio Effects cameras)
+    if (
+      lastErr?.name !== "NotAllowedError" &&
+      lastErr?.name !== "PermissionDeniedError" &&
+      navigator.mediaDevices.enumerateDevices
+    ) {
+      try {
+        const devices = await navigator.mediaDevices.enumerateDevices();
+        const cams = devices.filter((d) => d.kind === "videoinput");
+        this._logDebug("video_devices", {
+          count: cams.length,
+          labels: cams.map((c) => c.label || c.deviceId.slice(0, 8)),
+        });
+        for (const cam of cams) {
+          try {
+            return await navigator.mediaDevices.getUserMedia({
+              video: { deviceId: { exact: cam.deviceId } },
+              audio: false,
+            });
+          } catch (err) {
+            lastErr = err;
+          }
+        }
+      } catch {}
+    }
+
+    throw lastErr || new Error("Unable to open webcam stream");
+  }
+
   async start() {
     if (this.running) return true;
     try {
       this.onStatus("Requesting camera…", "LOADING");
-      this.stream = await navigator.mediaDevices.getUserMedia({
-        video: {
-          facingMode: "user",
-          width: { ideal: 320 },
-          height: { ideal: 240 },
-        },
-        audio: false,
-      });
+      this.stream = await this._openCameraStream();
+      this.video.setAttribute("playsinline", "");
+      this.video.muted = true;
       this.video.srcObject = this.stream;
       await this.video.play();
+
+      this._logDebug("camera_started", {
+        w: this.video.videoWidth,
+        h: this.video.videoHeight,
+      });
 
       this.running = true;
       this.prevGray = null;
@@ -124,7 +191,21 @@ class GestureEngine {
     } catch (err) {
       this.running = false;
       this.engineType = "standby";
-      this.onStatus("Camera blocked or unavailable", "NO CAMERA");
+      const name = err?.name || "Error";
+      const msg = err?.message || String(err);
+      this._logDebug("camera_failed", { errName: name, errMsg: msg });
+
+      let friendly = `Camera error (${name})`;
+      if (name === "NotAllowedError" || name === "PermissionDeniedError") {
+        friendly = "Permission denied — allow camera in browser";
+      } else if (name === "NotFoundError" || name === "DevicesNotFoundError") {
+        friendly = "No webcam detected (check Fn camera switch)";
+      } else if (name === "NotReadableError" || name === "TrackStartError") {
+        friendly = "Camera busy — close other video apps";
+      } else if (name === "OverconstrainedError") {
+        friendly = "Camera resolution mismatch — retry";
+      }
+      this.onStatus(friendly, name === "NotAllowedError" ? "BLOCKED" : "NO CAMERA");
       return false;
     }
   }
