@@ -105,6 +105,7 @@
   let scoresDB = { wrap: [], box: [], best: { wrap: 0, box: 0 } };
   let activeTrainLabel = "UP";
   let captureTimer = null;
+  let lastGameOverAt = 0;
 
   // Theme helper
   function getVar(name) {
@@ -215,6 +216,7 @@
         return;
       }
       if (gameState === "gameover") {
+        if (performance.now() - lastGameOverAt < 1200) return;
         startGame();
         return;
       }
@@ -497,6 +499,7 @@
 
   function triggerGameOver(won) {
     gameState = "gameover";
+    lastGameOverAt = performance.now();
     stateChip.textContent = won ? "PERFECT" : "GAME OVER";
     audio.playGameOver(theme === "nokia");
     shakeMag = 10;

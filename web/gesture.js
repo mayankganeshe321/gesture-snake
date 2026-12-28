@@ -42,6 +42,7 @@ class GestureEngine {
     this.mpBusy = false;
     this.lastLandmarks = null;
     this.smoothLandmarks = null;
+    this.lastHandSeenAt = 0;
     this.palmHistory = [];
     this.lastZoneDir = null;
     this.handPosture = "NONE";
@@ -60,9 +61,9 @@ class GestureEngine {
     this.candidateStreak = 0;
     this.lastSwipeDir = null;
     this.lastSwipeAt = 0;
-    this.cooldownMs = 260;
-    this.sameDirCooldownMs = 600;
-    this.reversalBlockMs = 420;
+    this.cooldownMs = 280;
+    this.sameDirCooldownMs = 680;
+    this.reversalBlockMs = 520;
     this.lastPoseLabel = null;
     this.poseStreak = 0;
     this.arrowFlash = null;
@@ -308,8 +309,14 @@ class GestureEngine {
       this.ctx.drawImage(this.video, -cw, 0, cw, ch);
       this.ctx.restore();
 
-      // Always run fast lightweight motion tracker as instant fallback / helper
-      this._processMotionFrame();
+      // Only run offline motion-flow fallback when MediaPipe is NOT active.
+      // (Running both at once caused phantom MOTION triggers on 1-frame hand drops
+      //  and burned extra CPU.)
+      if (this.engineType !== "mediapipe") {
+        this._processMotionFrame();
+      } else {
+        this.motionTrail = [];
+      }
 
       if (this.engineType === "mediapipe" && this.mpHands && !this.mpBusy) {
         this.mpBusy = true;
@@ -402,8 +409,8 @@ class GestureEngine {
   }
 
   _smoothLandmarksEMA(raw) {
-    // Statue-stable adaptive EMA with deadzone freeze:
-    // Micro-jitter (< 0.008) is completely frozen so holding still produces ZERO wobble.
+    // Rock-solid adaptive EMA with deadzone freeze:
+    // Micro-jitter (< 0.012) is completely frozen so holding still produces ZERO drift.
     if (!this.smoothLandmarks || this.smoothLandmarks.length !== raw.length) {
       this.smoothLandmarks = raw.map((p) => ({ x: p.x, y: p.y, z: p.z || 0 }));
       return this.smoothLandmarks;
@@ -411,8 +418,8 @@ class GestureEngine {
     for (let i = 0; i < raw.length; i++) {
       const prev = this.smoothLandmarks[i];
       const delta = Math.hypot(raw[i].x - prev.x, raw[i].y - prev.y);
-      if (delta < 0.008) continue; // freeze micro-jitter completely
-      const a = delta > 0.06 ? 0.62 : delta > 0.025 ? 0.34 : 0.18;
+      if (delta < 0.012) continue; // freeze micro-jitter completely
+      const a = delta > 0.07 ? 0.58 : delta > 0.03 ? 0.30 : 0.14;
       prev.x += (raw[i].x - prev.x) * a;
       prev.y += (raw[i].y - prev.y) * a;
       prev.z += ((raw[i].z || 0) - prev.z) * a;
@@ -464,6 +471,7 @@ class GestureEngine {
     const rawMirrored = lms.map((p) => ({ x: 1 - p.x, y: p.y, z: p.z || 0 }));
     const mirrored = this._smoothLandmarksEMA(rawMirrored);
     this.lastLandmarks = mirrored;
+    this.lastHandSeenAt = performance.now();
 
     if (!this.mpFirstHandLogged) {
       this.mpFirstHandLogged = true;
@@ -554,11 +562,11 @@ class GestureEngine {
         const mag = Math.hypot(dx, dy);
         const speed = mag / dtSec;
 
-        const thresh = [0.22, 0.175, 0.14, 0.11, 0.085][this.sensitivity - 1];
-        const minSpeed = [0.65, 0.55, 0.45, 0.36, 0.28][this.sensitivity - 1];
+        const thresh = [0.24, 0.195, 0.16, 0.125, 0.095][this.sensitivity - 1];
+        const minSpeed = [0.72, 0.62, 0.52, 0.42, 0.34][this.sensitivity - 1];
         const absX = Math.abs(dx);
         const absY = Math.abs(dy);
-        const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.45;
+        const dominant = Math.max(absX, absY) >= Math.min(absX, absY) * 1.55;
         const conf = Math.min(1, mag / (thresh * 1.5));
 
         if (mag >= thresh && speed >= minSpeed && dominant) {
@@ -600,10 +608,10 @@ class GestureEngine {
         return;
       }
 
-      // Require 5 consecutive stable frames (~160ms) before switching direction
+      // Require 8 consecutive stable frames (~220ms) before switching direction
       if (targetDir === this.candidateDir) {
         this.candidateStreak++;
-        if (this.candidateStreak >= 5) {
+        if (this.candidateStreak >= 8) {
           this.lastLockedDir = targetDir;
           this.candidateStreak = 0;
           this.onConfidence(Math.round(this.lastZoneDir.confidence * 100));
@@ -718,8 +726,8 @@ class GestureEngine {
         };
       }
 
-      // If MediaPipe isn't active (or no hand found), drive controls with motion-flow
-      const shouldDrive = this.engineType === "motion" || !this.lastLandmarks;
+      // If MediaPipe isn't active, drive controls with motion-flow
+      const shouldDrive = this.engineType === "motion";
       if (shouldDrive) {
         if ((this.gestureMode === "pose" || this.gestureMode === "hybrid") && this.modelTrained) {
           const pred = this.predict(this.lastFeatureVec.vec, "motion");
@@ -920,7 +928,7 @@ class GestureEngine {
     const absY = Math.abs(dy);
     const dominance = Math.max(absX, absY) / Math.max(0.01, Math.min(absX, absY));
     // Diagonal dead-band: keep locked direction if hovering near the 45° border
-    if (dominance < 1.35) {
+    if (dominance < 1.45) {
       if (this.lastLockedDir) {
         return { label: this.lastLockedDir, confidence: 0.72 };
       }
@@ -997,7 +1005,7 @@ class GestureEngine {
     ctx.textBaseline = "top";
     const lockText =
       this.engineType === "mediapipe" && this.lastLandmarks
-        ? `${this.handPosture} • ${this.fps} FPS`
+        ? `${this.lastLockedDir ? "LOCK " + this.lastLockedDir : this.handPosture} • ${this.fps} FPS`
         : this.engineType === "mediapipe"
           ? `SCANNING • ${this.fps} FPS`
           : `SKIN FLOW • ${this.fps} FPS`;
